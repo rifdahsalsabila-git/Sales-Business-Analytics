@@ -147,7 +147,6 @@ Revenue at Risk  = CALCULATE([Total Sales],
 classicmodels-sql-analysis/
 ├── ECOMMERCE_DASHBOARD.sql    # preprocessing, EDA, pembuatan view, dan validasi
 ├── ECOMMERCE_DASHBOARD.pbix   # dashboard Power BI (2 halaman)
-├── sql workbench.mwb          # file model MySQL Workbench (skema + ERD)
 ├── erd.png                    # screenshot/export diagram ERD
 └── README.md
 ```
