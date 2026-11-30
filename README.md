@@ -1,6 +1,6 @@
-# Classic Models — Sales & Business Analytics (SQL + Power BI)
+# Classic Models: Sales & Cancellation Analytics (SQL + Power BI)
 
-Analisis data penjualan pada database **classicmodels** (perusahaan retail model mobil/scale model klasik) menggunakan **SQL** untuk data preprocessing dan exploratory data analysis (EDA), lalu divisualisasikan dalam **dashboard Power BI** dua halaman untuk membantu pengambilan keputusan bisnis.
+Dashboard penjualan dan pembatalan order pada database **classicmodels** (perusahaan retail model mobil/scale model klasik). **SQL** dipakai untuk mengekstrak data dari 6 tabel menjadi satu view, lalu **Power BI** dipakai untuk feature engineering (DAX), pemodelan metrik, dan visualisasi dalam dashboard dua halaman.
 
 ![MySQL](https://img.shields.io/badge/-MySQL-4479A1?style=flat-square&logo=mysql&logoColor=white)
 ![MySQL Workbench](https://img.shields.io/badge/-MySQL%20Workbench-00758F?style=flat-square&logo=mysql&logoColor=white)
@@ -10,163 +10,197 @@ Analisis data penjualan pada database **classicmodels** (perusahaan retail model
 
 ## 📋 Ringkasan
 
-`classicmodels` adalah database contoh yang umum dipakai untuk latihan SQL, berisi data operasional sebuah perusahaan seperti: pelanggan, pesanan, produk, pembayaran, karyawan, dan kantor cabang.
+`classicmodels` adalah database contoh yang umum dipakai untuk latihan SQL, berisi data pelanggan, pesanan, produk, pembayaran, karyawan, dan kantor cabang.
 
-Project ini terdiri dari tiga tahap:
+Project ini menjawab dua pertanyaan bisnis:
 
-1. **Preprocessing (SQL):** memeriksa kualitas data, yaitu missing value, duplikat, orphan record, nilai tidak wajar, konsistensi teks, dan outlier.
-2. **EDA (SQL):** menjawab pertanyaan bisnis seputar revenue, produk, pelanggan, wilayah, tren waktu, tim sales, status order, dan pengiriman.
-3. **Dashboard (Power BI):** data digabung menjadi satu view (`vw_sales`) lalu divisualisasikan dalam dashboard dua halaman: **Overview** dan **Insights**.
+1. **Bagaimana performa penjualan secara keseluruhan?** (sales, profit, margin, produk, negara, pelanggan, sales rep)
+2. **Seberapa besar kerugian akibat order yang dibatalkan, dan berapa revenue yang masih berisiko?**
 
-## 🗄️ Skema Database
+Alur kerjanya:
 
-8 tabel yang saling berelasi:
+1. **SQL:** menggabungkan `orders`, `orderdetails`, `products`, `customers`, `employees`, dan `offices` menjadi satu view bernama `ecommerce` dengan **grain 1 baris = 1 order line**.
+2. **Power BI (feature engineering):** menambahkan calculated column (`Sales Amount`, `Cost Amount`, `Profit`, `Year-Month`, `Is Cancelled`, `Is At Risk`) dan DAX measure.
+3. **Power BI (dashboard):** visualisasi dua halaman, yaitu **Sales Overview** dan **Cancellation & Revenue at Risk**.
 
-| Tabel | Isi |
+## 🗄️ Sumber Data
+
+Tabel yang dipakai dari database `classicmodels`:
+
+| Tabel | Dipakai untuk |
 |---|---|
-| `customers` | Data pelanggan (nama, kontak, negara, credit limit) |
-| `orders` | Pesanan (tanggal order, tanggal kirim, status) |
-| `orderdetails` | Detail item per pesanan (produk, jumlah, harga) |
-| `products` | Katalog produk (nama, harga beli, MSRP, stok) |
-| `productlines` | Kategori/lini produk |
-| `payments` | Riwayat pembayaran pelanggan |
-| `employees` | Data karyawan/sales rep |
-| `offices` | Kantor cabang perusahaan |
+| `orders` | Tanggal order, tanggal required, tanggal kirim, status |
+| `orderdetails` | Quantity dan harga jual per item |
+| `products` | Product line, harga beli (`buyPrice`), MSRP |
+| `customers` | Nama customer, negara, kota, credit limit |
+| `employees` | Sales rep dari tiap customer |
+| `offices` | Kota, negara, dan territory kantor sales rep |
 
-Relasi utama dapat dilihat pada `erd.png`.
+`payments` dan `productlines` tidak dipakai. `payments` terhubung ke customer, bukan ke order, jadi tidak bisa dicocokkan dengan profit per order.
 
-## 🧹 Data Preprocessing
+### View `ecommerce`
 
-Semua pengecekan ada di **Part 2** pada file `ECOMMERCE_DASHBOARD.sql`:
+```sql
+CREATE VIEW ecommerce AS
+SELECT
+  o.orderNumber, od.orderLineNumber,
+  o.orderDate, o.requiredDate, o.shippedDate, o.status,
+  c.customerNumber, c.customerName, c.country, c.city, c.creditLimit,
+  p.productCode, p.productName, p.productLine, p.buyPrice, p.MSRP,
+  od.quantityOrdered, od.priceEach,
+  e.employeeNumber, CONCAT(e.firstName,' ',e.lastName) AS salesRepName,
+  f.city AS officeCity, f.country AS officeCountry, f.territory
+FROM orders o
+JOIN orderdetails od ON o.orderNumber = od.orderNumber
+JOIN products p      ON od.productCode = p.productCode
+JOIN customers c     ON o.customerNumber = c.customerNumber
+LEFT JOIN employees e ON c.salesRepEmployeeNumber = e.employeeNumber
+LEFT JOIN offices f   ON e.officeCode = f.officeCode;
+```
 
-| Pengecekan | Keterangan |
-|---|---|
-| Missing values | `customers`, `orders`, dan `products` |
-| Duplikat | Pelanggan, produk, order line, dan nomor order |
-| Referential integrity | Order tanpa pelanggan, order line tanpa produk atau order |
-| Nilai tidak wajar | Quantity/harga ≤ 0, barang dikirim sebelum dipesan, `buyPrice` > MSRP, stok negatif |
-| Konsistensi teks | Spasi berlebih dan ejaan nama negara |
-| Outlier | Harga jual jauh dari MSRP (di bawah 50% atau di atas 150%) |
+- `JOIN` biasa untuk tabel inti order, dan `LEFT JOIN` untuk `employees` dan `offices` agar customer tanpa sales rep tetap masuk.
+- Order berstatus **Cancelled tetap ada di view** dan difilter di Power BI, supaya kerugian akibat pembatalan bisa dianalisis.
+- Hasilnya **2.996 baris** dari **326 order**, rentang **6 Jan 2003 sampai 31 Mei 2005**.
 
-**Keputusan preprocessing:**
+## 🔧 Feature Engineering (Power BI)
 
-- `shippedDate` NULL (sekitar 2% baris) dibiarkan NULL karena menandakan order belum dikirim, bukan error data.
-- `state` NULL diganti `'N/A'` di view supaya tidak muncul blank di visualisasi.
-- Pelanggan tanpa sales rep tetap dipertahankan dengan `LEFT JOIN`.
-- Order berstatus *Cancelled* tetap masuk ke view dan difilter di Power BI, supaya kerugian akibat pembatalan bisa dianalisis.
+| Kolom | Rumus | Fungsi |
+|---|---|---|
+| `Sales Amount` | `quantityOrdered * priceEach` | Penjualan per baris |
+| `Cost Amount` | `quantityOrdered * buyPrice` | Biaya per baris |
+| `Profit` | `Sales Amount - Cost Amount` | Profit per baris |
+| `Year`, `Month Number` | dari `orderDate` | Analisis waktu |
+| `Year-Month` | `FORMAT(orderDate, "YYYY-MM")` | Tren bulanan |
+| `Is Cancelled` | `1` jika status = Cancelled | Flag order batal |
+| `Is At Risk` | `1` jika status = On Hold, Disputed, atau In Process | Flag revenue berisiko |
 
-## ❓ Pertanyaan Bisnis yang Dijawab (EDA)
-
-**Performa keseluruhan**
-1. Berapa total revenue, jumlah order, dan rata-rata nilai order?
-2. Berapa revenue, profit, dan profit margin (di luar order yang dibatalkan)?
-
-**Produk**
-
-3. 10 produk dengan revenue terbesar
-4. Produk paling laku berdasarkan kuantitas terjual
-5. Revenue, profit, margin, dan persentase kontribusi tiap lini produk
-6. Rata-rata harga (MSRP) per lini produk
-7. Produk dengan stok paling sedikit
-8. Produk yang belum pernah terjual
-
-**Pelanggan & wilayah**
-
-9. 10 pelanggan dengan total pembelian terbesar
-10. Pelanggan dengan jumlah order terbanyak
-11. Pelanggan yang belum pernah melakukan order
-12. Revenue per negara
-13. Negara dengan jumlah pelanggan terbanyak
-
-**Tren & tim sales**
-
-14. Revenue bulanan beserta pertumbuhan month-over-month
-15. Revenue tahunan
-16. Revenue per sales rep
-
-**Status order & pengiriman**
-
-17. Revenue per status order
-18. Nilai order yang dibatalkan per lini produk
-19. Revenue yang masih berisiko (On Hold, In Process, Disputed)
-20. Rata-rata hari pengiriman dan persentase pengiriman terlambat
-21. Total pembayaran per tahun
+Di Power Query, `buyPrice` dan `priceEach` diubah ke tipe **Currency**.
 
 ## 📊 Dashboard Power BI
 
-Data diambil dari view `vw_sales` (gabungan `orders`, `orderdetails`, `products`, `customers`, dan `employees`), dengan satu baris per order line.
+Data diambil langsung dari view `ecommerce` (MySQL, `localhost:3306`). Dashboard memakai **Import mode**, jadi data baru muncul setelah **Refresh**.
 
-### Halaman 1: Overview
+### Halaman 1: Sales Overview
 *Bagaimana performa bisnis secara keseluruhan?*
 
-- **KPI cards:** Total Sales, Total Profit, Profit Margin %, Total Orders, Average Order Value
-- **Tren** sales dan profit per waktu
-- **Sales by product line**
-- **Profit by country** (peta)
-- **Top Customers** dan **Top Sales Person**
-- **Slicer:** rentang tanggal, negara, dan product line
+- **KPI cards:** Total Profit, Total Sales, Profit Margin %, Number of Orders, Average Order Value
+- **Tren** Total Sales dan Total Profit per waktu
+- **Total Sales dan Profit by Product Line**
+- **Total Profit by Country** (peta)
+- **Top Customer by Profit**
+- **Top Sales Rep by Number of Orders**
+- **Order Status** (semua status)
+- **Slicer:** rentang tanggal, country, dan product line
 
-### Halaman 2: Insights
+### Halaman 2: Cancellation & Revenue at Risk
 *Seberapa besar kerugian akibat pembatalan, dan apa yang masih berisiko?*
 
-- **KPI cards:** Cancelled Value, Cancel Rate %, Revenue at Risk
-- **Key Insight:** teks dinamis yang berubah mengikuti slicer
-- **Recommendation:** rekomendasi tindak lanjut untuk manajemen
-- **Order Status** dan **Cancelled by Product Line**
+- **KPI cards:** Cancelled Orders, Cancel Rate %, Profit Lost (Cancelled), Average Cancel Order Value, Revenue at Risk
+- **Tren** Cancelled Orders per waktu
+- **Cancelled Orders by Product Line**
+- **Cancelled Orders by Country** (peta)
+- **Top Customer by Cancel Sales**
+- **Top Sales by Cancel Sales**
+- **Revenue at Risk by Product Line** (pie chart)
+- **Slicer:** rentang tanggal, country, dan product line
 
 ### DAX Measures
 
-```DAX
-Total Sales      = SUM('classicmodels vw_sales'[salesAmount])
-Total Profit     = SUM('classicmodels vw_sales'[profit])
-Profit Margin %  = DIVIDE([Total Profit], [Total Sales])
-Total Orders     = DISTINCTCOUNT('classicmodels vw_sales'[orderNumber])
-Avg Order Value  = DIVIDE([Total Sales], [Total Orders])
+Order **Cancelled tidak dihitung** di KPI penjualan. `KEEPFILTERS` dipakai agar slicer atau axis status tetap berfungsi.
 
-Cancelled Value  = CALCULATE([Total Sales], 'classicmodels vw_sales'[status] = "Cancelled")
-Cancel Rate %    = DIVIDE([Cancelled Value], [Total Sales])
-Revenue at Risk  = CALCULATE([Total Sales],
-                     'classicmodels vw_sales'[status] IN {"On Hold", "In Process", "Disputed"})
+```DAX
+Total Sales =
+CALCULATE(SUM('classicmodels ecommerce'[Sales Amount]),
+          KEEPFILTERS('classicmodels ecommerce'[status] <> "Cancelled"))
+
+Total Profit =
+CALCULATE(SUM('classicmodels ecommerce'[Profit]),
+          KEEPFILTERS('classicmodels ecommerce'[status] <> "Cancelled"))
+
+Number of Orders =
+CALCULATE(DISTINCTCOUNT('classicmodels ecommerce'[orderNumber]),
+          KEEPFILTERS('classicmodels ecommerce'[status] <> "Cancelled"))
+
+Average Order Value = DIVIDE([Total Sales], [Number of Orders])
+Profit Margin %     = DIVIDE([Total Profit], [Total Sales])
+
+-- Semua status (untuk Order Status dan penyebut Cancel Rate)
+Total Orders (All) = DISTINCTCOUNT('classicmodels ecommerce'[orderNumber])
+
+-- Cancellation
+Cancelled Orders =
+CALCULATE(DISTINCTCOUNT('classicmodels ecommerce'[orderNumber]),
+          KEEPFILTERS('classicmodels ecommerce'[status] = "Cancelled"))
+
+Cancelled Sales =
+CALCULATE(SUM('classicmodels ecommerce'[Sales Amount]),
+          KEEPFILTERS('classicmodels ecommerce'[status] = "Cancelled"))
+
+Profit Lost (Cancelled) =
+CALCULATE(SUM('classicmodels ecommerce'[Profit]),
+          KEEPFILTERS('classicmodels ecommerce'[status] = "Cancelled"))
+
+Cancel Rate %              = DIVIDE([Cancelled Orders], [Total Orders (All)])
+Average Cancel Order Value = DIVIDE([Cancelled Sales], [Cancelled Orders])
+
+-- Revenue yang masih berisiko (On Hold, Disputed, In Process)
+Revenue at Risk =
+CALCULATE(SUM('classicmodels ecommerce'[Sales Amount]),
+          'classicmodels ecommerce'[Is At Risk] = 1)
 ```
+
+## 💡 Key Findings
+
+**Penjualan (di luar order yang dibatalkan)**
+
+- Total sales **$9,37 juta** dengan profit **$3,73 juta**, profit margin **39,84%**, dari **320 order** dengan rata-rata nilai order **$29,27 ribu**.
+- **Classic Cars** adalah product line terbesar, sekitar **40%** dari total sales (≈$3,77 juta). Trains paling kecil (≈$0,18 juta).
+- **USA** adalah negara dengan profit terbesar (≈$1,29 juta, sekitar 35% dari total profit), diikuti Spain dan France.
+- Dua customer teratas, **Euro+ Shopping Channel** dan **Mini Gifts Distributors Ltd.**, menyumbang sekitar **15%** dari total profit.
+- Sales rep dengan order terbanyak adalah **Gerard Hernandez** (42 order).
+
+**Pembatalan dan risiko**
+
+- Hanya **6 dari 326 order (1,84%)** yang dibatalkan, tetapi nilainya **$238,9 ribu** dengan profit hilang **$94,4 ribu**.
+- Rata-rata order yang dibatalkan (**$39,8 ribu**) lebih besar dari rata-rata order normal (**$29,3 ribu**), jadi yang batal cenderung order bernilai besar.
+- Setiap order yang dibatalkan berasal dari **customer yang berbeda** (tidak ada customer yang berulang kali membatalkan).
+- **Revenue at Risk** mencapai **$366,0 ribu** dari **13 order** (On Hold 4, In Process 6, Disputed 3).
 
 ## 🛠️ Skill yang Ditunjukkan
 
-- Data quality checking: missing value, duplikat, orphan record, outlier
-- Desain skema & ERD (Entity-Relationship Diagram) di MySQL Workbench
-- `JOIN` multi-tabel (inner join, left join)
-- Agregasi (`SUM`, `COUNT`, `AVG`) dengan `GROUP BY` dan `HAVING`
-- Window function (`SUM() OVER`, `LAG`) dan CTE
-- Pembuatan **view** sebagai data source siap pakai untuk BI
-- Validasi hasil: total di view dicocokkan dengan perhitungan data mentah
-- Pemodelan data dan **DAX measures** di Power BI
-- Desain dashboard dan data storytelling (insight dan rekomendasi)
+- `JOIN` multi-tabel (inner dan left join) dan pembuatan **view** sebagai data source siap pakai untuk BI
+- Penentuan **grain** data dan pemilihan tabel yang relevan
+- Feature engineering dengan calculated column di Power BI
+- **DAX measures** (`CALCULATE`, `KEEPFILTERS`, `DISTINCTCOUNT`, `DIVIDE`)
+- Desain dashboard dua halaman dengan KPI, slicer, dan chart yang saling terfilter
+- Analisis pembatalan order dan revenue at risk
 
 ## 📁 Struktur Project
 
 ```
 classicmodels-sql-analysis/
-├── ECOMMERCE_DASHBOARD.sql    # preprocessing, EDA, pembuatan view, dan validasi
-├── ECOMMERCE_DASHBOARD.pbix   # dashboard Power BI (2 halaman)
-├── erd.png                    # screenshot/export diagram ERD
+├── ECOMMERCE_DASHBOARD_2.sql    # preview tabel dan pembuatan view ecommerce
+├── ECOMMERCE_DASHBOARD_2.pbix   # dashboard Power BI (2 halaman)
+├── erd.png                      # screenshot/export diagram ERD
 └── README.md
 ```
 
 ## ⚙️ Cara Menjalankan
 
-1. Install [MySQL Workbench](https://dev.mysql.com/downloads/workbench/) dan MySQL Server (8.0 atau lebih baru, karena script memakai window function).
+1. Install [MySQL Workbench](https://dev.mysql.com/downloads/workbench/) dan MySQL Server.
 2. Download dataset `classicmodels` (data + skema) dari [mysqltutorial.org](https://www.mysqltutorial.org/getting-started-with-mysql/mysql-sample-database/) lalu jalankan file `.sql`-nya di Workbench (**File → Run SQL Script**).
-3. Buka `ECOMMERCE_DASHBOARD.sql` di Workbench dan jalankan berurutan:
-   - **Part 1-3:** pemahaman data, preprocessing, dan EDA
-   - **Part 4:** membuat view `vw_sales`
-   - **Part 5:** validasi view
-4. Untuk dashboard, install **MySQL Connector/NET**, lalu buka `ECOMMERCE_DASHBOARD.pbix` di Power BI Desktop.
+3. Buka `ECOMMERCE_DASHBOARD_2.sql` dan jalankan bagian `CREATE VIEW ecommerce`.
+4. Untuk dashboard, install **MySQL Connector/NET**, lalu buka `ECOMMERCE_DASHBOARD_2.pbix` di Power BI Desktop.
 5. Jika data tidak muncul, ubah sumber data: **Transform data → Data source settings**, arahkan ke server `localhost:3306`, database `classicmodels`, lalu klik **Refresh**.
 
 ## 📌 Catatan
 
-- Rentang data adalah **2003-2005**, dan tahun 2005 hanya sebagian, jadi hati-hati saat membandingkan antar tahun.
-- Tabel `payments` terhubung ke pelanggan, bukan ke order, sehingga tidak bisa dicocokkan dengan order tertentu.
-- Jumlah order yang dibatalkan relatif kecil dibanding total penjualan, tetapi tetap dianalisis untuk melihat pola dan potensi kerugian.
+- Rentang data adalah **2003-2005**, dan tahun 2005 hanya sampai Mei, jadi hati-hati saat membandingkan antar tahun.
+- Tabel `payments` terhubung ke customer, bukan ke order, sehingga tidak dipakai untuk analisis profit per order.
+- Karena grain-nya per order line, jumlah order selalu dihitung dengan `DISTINCTCOUNT(orderNumber)`, bukan `COUNT` baris.
+- Definisi **Revenue at Risk** adalah asumsi: order berstatus On Hold, In Process, atau Disputed. Ubah kolom `Is At Risk` jika definisinya berbeda.
+- Tidak ada kolom tanggal pembatalan, jadi analisis waktu untuk pembatalan memakai tanggal order atau required date.
+- Data pembatalan kecil (6 order), jadi ranking customer atau sales rep pada halaman cancel sebaiknya dilihat dari nilai (Cancelled Sales), bukan jumlah order.
 
 ## 📫 Kontak
 
